@@ -1,0 +1,377 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{parskip}
+\usepackage{amsmath}
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric,arrows.meta,positioning,fit}
+
+\titleformat{\section}{\normalfont\Large\bfseries}{\thesection}{1em}{}
+\titleformat{\subsection}{\normalfont\large\bfseries}{\thesubsection}{1em}{}
+
+\definecolor{codebg}{RGB}{245,245,245}
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  framerule=0.3pt,
+  rulecolor=\color{gray!50},
+  breaklines=true,
+  columns=fullflexible,
+  showstringspaces=false,
+  captionpos=b,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=8pt,
+  belowskip=8pt,
+}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!50!black,
+  urlcolor=blue!50!black,
+  citecolor=blue!50!black,
+}
+
+\title{\textbf{\texttt{top5001.m} --- Code Walkthrough}\\[4pt]
+\large A Mesh-Adaptive SIMP Topology Optimizer}
+\author{trullekrul}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+This note explains what \texttt{top5001.m} actually computes and how the
+code is organized, function by function, for someone reading it for the
+first time. It uses the descriptive variable names introduced in
+\texttt{top5001\_renamed.m} where that helps, but everything described here
+is the same algorithm and the same numerical behavior as the original file.
+\end{abstract}
+
+\section{What the program does}
+
+\texttt{top5001} designs the stiffest possible cantilever (a beam clamped at
+one end, loaded at the other) out of a fixed amount of material, using
+\textbf{density-based topology optimization} (the SIMP method) combined with
+\textbf{anisotropic, metric-driven mesh adaptation}. Concretely, it solves
+
+\[
+\min_{\rho} \; c(\rho) = \sum_{\text{elements}} \big(E_{\min} + (1-E_{\min})\,\rho^{\,p}\big)\, u^\top k_0 u
+\qquad
+\text{s.t.} \quad \frac{\int \rho \, dx}{\int dx} = V^\ast, \quad 0 \le \rho \le 1,
+\]
+
+where $\rho$ is a nodal material density field (0 = void, 1 = solid), $p$ is
+the SIMP penalization exponent, $u$ is the displacement solution of a linear
+elasticity problem under the current design, and $V^\ast$ is the target
+volume fraction. What makes this implementation distinctive compared to a
+textbook 88-line SIMP code is that the finite-element mesh itself is
+periodically \emph{regenerated} during the optimization, refined where the
+design sensitivity is large (feature boundaries) and coarsened elsewhere ---
+so resolution follows the design instead of being fixed up front on a
+uniform grid.
+
+\section{Calling the driver}
+
+\begin{lstlisting}[language=matlab]
+top5001(metricScalingFactor, filterLength, volumeFraction, poissonRatio, ...
+        is3D, lengthX, lengthY, lengthZ, initialMeshSize, ...
+        totalIterations, minStiffnessRatio, outputDir, ...
+        moveLimit, adaptEveryNIter, useSymmetry)
+\end{lstlisting}
+
+\begin{center}
+\begin{tabular}{@{}p{3.6cm}p{10.8cm}@{}}
+\toprule
+\textbf{Parameter} & \textbf{Meaning} \\
+\midrule
+\texttt{metricScalingFactor} & Scaling factor for the adaptation metric (\texttt{metric\_pnorm}). \texttt{NaN} disables adaptation entirely; an integer instead requests that many mesh nodes. \\
+\texttt{filterLength}  & Radius $L_{\min}$ of the density (Helmholtz PDE) filter. \\
+\texttt{volumeFraction} & Target volume fraction $V^\ast$. \\
+\texttt{poissonRatio}  & Material Poisson's ratio $\nu$. \\
+\texttt{is3D}          & \texttt{false}/\texttt{true} for 2D/3D; \texttt{2} or \texttt{3} additionally selects a 2- or 3-load-case variant. \\
+\texttt{lengthX,Y,Z}   & Domain dimensions (\texttt{lengthZ} is \texttt{[]} in 2D). \\
+\texttt{initialMeshSize} & Initial element edge length. \\
+\texttt{totalIterations} & Number of optimization iterations. \\
+\texttt{minStiffnessRatio} & $E_{\min}$, the stiffness of ``void'' material (kept nonzero to avoid a singular stiffness matrix). \\
+\texttt{outputDir}     & Directory for \texttt{.pvd}/\texttt{.vtk} (ParaView) output, the log file, and (in 3D) the exported \texttt{.stl}. \\
+\texttt{moveLimit}     & Maximum per-iteration change allowed in $\rho$ (optimality-criteria move limit). \\
+\texttt{adaptEveryNIter} & Remesh every $N$ iterations; \texttt{false}/\texttt{0} disables adaptation regardless of \texttt{metricScalingFactor}. \\
+\texttt{useSymmetry}   & Model only a symmetric quarter/half of the domain; mirrored back before STL export. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{File layout}
+
+The whole program lives in one file with 120 local functions, split cleanly
+into two layers:
+
+\begin{center}
+\begin{tabular}{@{}p{4.6cm}p{9.8cm}@{}}
+\toprule
+\textbf{Layer} & \textbf{Functions} \\
+\midrule
+Problem driver (documented, $\sim$450 lines) &
+\texttt{top5001} (entry point), \texttt{optC} (optimality-criteria update),
+\texttt{mesh\_cant}/\texttt{mesh\_cant3D} (cantilever domain \& load setup),
+\texttt{get\_ND} (a design-discreteness diagnostic), \texttt{mesh\_reflect}
+(symmetry mirroring for output) \\
+Generic shared library ($\sim$5{,}100 lines, reused by \texttt{top5000.m}/\texttt{top5002.m} too) &
+\texttt{adapt\_*} (mesh refinement/coarsening/edge-flipping/smoothing),
+\texttt{bks\_*} (mesh bookkeeping: edge/face/neighbor tables, greedy
+coloring), \texttt{fem\_*} (FEM assembly and solves), \texttt{metric\_*}
+(anisotropic mesh-metric computation), \texttt{export\_stl},
+\texttt{mesh\_rect}/\texttt{mesh\_rect3D} (unstructured mesh generation) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The rest of this document walks through the driver layer in the order it
+executes.
+
+\section{Setup}
+
+\texttt{top5001} first builds the initial mesh and boundary-condition
+description by calling \texttt{mesh\_cant} (2D) or \texttt{mesh\_cant3D}
+(3D). Both build a rectangular (or box) domain of the requested dimensions
+with \texttt{mesh\_rect}/\texttt{mesh\_rect3D}, tag the clamped edge/face and
+the loaded edge/face with boundary IDs, and --- if the domain is
+symmetric --- snap corner nodes onto the axis so the mirror plane is exact.
+\texttt{is3D} additionally selects between one, two, or three simultaneous
+load cases by populating extra entries of \texttt{boundaryConds}.
+
+\subsection{The \texttt{boundaryConds} structure}
+
+Boundary conditions are threaded through the whole pipeline as a nested cell
+array. Each field is a cell indexed by load case:
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{4.1cm}p{9.3cm}@{}}
+\toprule
+\textbf{Field} & \textbf{Meaning} \\
+\midrule
+\texttt{boundaryConds\{1\}}          & Boundary ID(s) of the clamped (zero-displacement) support. \\
+\texttt{boundaryConds\{2\}\{1\}(ii)} & Boundary ID carrying the load for load case \texttt{ii}. \\
+\texttt{boundaryConds\{2\}\{2,ii\}}  & Load stress tensor (direction \& magnitude) for load case \texttt{ii}. \\
+\texttt{boundaryConds\{3\}\{ii\}}    & Symmetry boundary IDs for load case \texttt{ii} (normal displacement free). \\
+\texttt{boundaryConds\{4\}\{ii\}}    & Anti-symmetry boundary IDs for load case \texttt{ii} (only normal displacement free). \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\texttt{filterBoundaryIDs} is a separate, simpler list: boundary IDs that
+should \emph{not} act as Dirichlet boundaries for the density filter PDE
+(load and symmetry edges/faces, so density is not artificially forced to a
+boundary value there).
+
+\section{The optimization loop}
+
+Figure~\ref{fig:loop} shows one iteration. Every step below refers to the
+corresponding line group inside the \texttt{for iter = 1:totalIterations}
+loop in \texttt{top5001}.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  node distance=8mm and 14mm,
+  box/.style={draw, rounded corners, align=center, minimum height=9mm, minimum width=30mm, font=\small},
+  every path/.style={-{Latex[length=2mm]}, thick}
+]
+\node[box] (filt) {Density filter\\\texttt{fem\_filter}};
+\node[box, right=of filt] (fem) {FEM solve\\\texttt{fem\_hooke}};
+\node[box, right=of fem] (obj) {Objective \&\\sensitivity};
+\node[box, below=of obj] (adapt) {Mesh adapt\\\emph{(every $N$ iters)}};
+\node[box, left=of adapt] (oc) {OC update\\\texttt{optC}};
+\node[box, left=of oc] (cont) {SIMP\\continuation};
+\node[box, below=of cont, minimum width=30mm] (out) {Log \& export};
+
+\draw (filt) -- (fem);
+\draw (fem) -- (obj);
+\draw (obj) -- (adapt);
+\draw (adapt) -- (oc);
+\draw (oc) -- (cont);
+\draw (cont) -- (out);
+\draw (out.west) -- ++(-8mm,0) |- (filt.south);
+\end{tikzpicture}
+\caption{One iteration of the \texttt{top5001} optimization loop.}
+\label{fig:loop}
+\end{figure}
+
+\subsection{1. Density filtering}
+
+\begin{lstlisting}[language=matlab]
+filteredRho = fem_filter(tri,xy,bndmesh,filterLength,rho, ...
+                         filterBoundaryIDs,options);
+filteredRho = mean(filteredRho(tri),2);
+\end{lstlisting}
+
+\texttt{fem\_filter} solves the linear Helmholtz-type PDE filter (a
+standard, mesh-independent substitute for the classical distance-weighted
+density filter):
+\[
+L_{\min}^2 \, \nabla^2\rho_f - \rho_f = -\rho \quad \text{on the domain},
+\]
+producing a smoothed \emph{nodal} density field, which is then averaged back
+to an \emph{elementwise} field (\texttt{filteredRho}) for use in the
+material law. Filtering both the density and, later, its sensitivity is what
+keeps the optimizer from producing checkerboard patterns and mesh-dependent
+designs.
+
+\subsection{2. FEM solve}
+
+\begin{lstlisting}[language=matlab]
+dispField = fem_hooke(tri,xy,bndmesh,filteredRho,minStiffnessRatio, ...
+                       poissonRatio,simpPenalty,boundaryConds,femBasis);
+elemStrainEnergy = mean(fem_hooke_inner(tri,xy,dispField,poissonRatio,femBasis),2);
+\end{lstlisting}
+
+\texttt{fem\_hooke} assembles and solves the linear elasticity equation with
+the SIMP-interpolated stiffness
+$E(\rho_f) = E_{\min} + (1-E_{\min})\,\rho_f^{\,p}$
+(\texttt{simpPenalty} is $p$), for every load case in \texttt{boundaryConds}
+simultaneously (one column of \texttt{dispField} per load case).
+\texttt{fem\_hooke\_inner} then evaluates, per element, the strain energy
+$u^\top k_0 u$ associated with each solved displacement field --- this is the
+per-element compliance contribution \emph{before} the SIMP factor is applied.
+
+\subsection{3. Objective and sensitivity}
+
+\begin{lstlisting}[language=matlab]
+iterationLog(iter,1) = sum((minStiffnessRatio+(1.-minStiffnessRatio)* ...
+    filteredRho.^simpPenalty).*elemStrainEnergy.*elemVolumeWeight)/(2+4*is3D);
+objSensitivityElem = -simpPenalty*(1.-minStiffnessRatio)* ...
+    filteredRho.^(simpPenalty-1).*elemStrainEnergy;
+objSensitivity = fem_filter(tri,xy,bndmesh,filterLength,objSensitivityElem, ...
+                             filterBoundaryIDs,options,femBasis);
+\end{lstlisting}
+
+The compliance objective is the volume-weighted sum of SIMP-scaled strain
+energies. Because linear-elastic compliance minimization is self-adjoint,
+the sensitivity $\partial c/\partial\rho$ has the closed form implemented
+directly here (no separate adjoint solve is needed):
+$-p\,(1-E_{\min})\,\rho_f^{\,p-1}\, u^\top k_0 u$. That elemental sensitivity
+is pushed back through the \emph{same} Helmholtz filter used for the density
+(the comment \texttt{\%inconsistent} in the code flags that this reuses the
+density filter's operator rather than deriving the exact filter-chain-rule
+adjoint --- a common, deliberate simplification).
+
+\subsection{4. Mesh adaptation (periodic)}
+
+\begin{lstlisting}[language=matlab]
+if iter < totalIterations-freezeLastTwentyIters*20 && adaptEveryNIter ...
+      && mod(iter,adaptEveryNIter) == 0 && not(isnan(metricScalingFactor))
+    nodalMetric = metric_pnorm(tri,xy,objSensitivity,metricScalingFactor,2,options,femBasis);
+    ...
+    [tri,xy,nodalMetric,bndmesh,triQuality] = adapt_mesh(tri,xy,nodalMetric,bndmesh,geomfunc,options);
+    ...
+end
+\end{lstlisting}
+
+Every \texttt{adaptEveryNIter} iterations (and only if adaptation is
+enabled), the mesh is regenerated:
+
+\begin{enumerate}
+  \item \texttt{metric\_pnorm} recovers the Hessian of the (filtered)
+  sensitivity field at each node and turns it into an anisotropic
+  \emph{mesh-size metric tensor} --- the Chen--Sun--Xu $p$-norm-optimal
+  metric that concentrates resolution where the sensitivity field curves
+  sharply (feature boundaries), and coarsens where it is flat. This is the
+  same idea used in anisotropic mesh adaptation for PDE-error control,
+  applied here to the design sensitivity instead of a PDE solution error.
+  \item \texttt{adapt\_mesh} regenerates the mesh to conform to that metric,
+  via a sequence of coarsening, edge flipping, refinement, and smoothing
+  passes (the \texttt{adapt\_*}/\texttt{bks\_*} library). \texttt{rho},
+  \texttt{objSensitivity}, and the displacement magnitude are carried along
+  as extra columns of \texttt{nodalMetric} so they get interpolated onto the
+  new mesh consistently, instead of being recomputed from scratch.
+  \item Geometric quantities that depend on mesh connectivity ---
+  \texttt{femBasis}, \texttt{elemVolumeWeight}, and \texttt{nodalVolumeWeight}
+  --- are recomputed for the new mesh.
+\end{enumerate}
+
+When adaptation does not run this iteration, the code instead just computes
+the nodal displacement magnitude directly, for export.
+
+\subsection{5. Optimality-criteria update}
+
+\begin{lstlisting}[language=matlab]
+objSensitivity = objSensitivity.*nodalVolumeWeight;
+rho = optC(rho, objSensitivity, nodalVolumeWeight./sum(nodalVolumeWeight), ...
+           volumeFraction, moveLimit);
+\end{lstlisting}
+
+\texttt{optC} is the classic Bendsøe optimality-criteria (OC) update
+(as in Andreassen et al.'s ``88 lines'' MATLAB code): it bisects on a
+Lagrange multiplier $\lambda$ for the volume constraint, and for each
+$\lambda$ evaluates the heuristic update
+\[
+\rho^{\text{new}} = \operatorname{clip}_{[0,1]}\!\left(
+  \operatorname{clip}_{[\rho-m,\,\rho+m]}\!
+  \left(\rho\sqrt{\tfrac{-\partial c/\partial\rho}{\lambda\, \partial g/\partial\rho}}\right)
+\right),
+\]
+where $m$ is \texttt{moveLimit} and $g$ is the volume constraint; bisection
+stops once the resulting $\rho^{\text{new}}$ satisfies the volume constraint
+to within $10^{-4}$.
+
+\subsection{6. SIMP continuation}
+
+\begin{lstlisting}[language=matlab]
+if simpPenalty < 3.+is3D
+  simpPenalty = simpPenalty*simpPenaltyGrowthFactor;
+  ...
+end
+\end{lstlisting}
+
+The penalization exponent $p$ starts at 1 (no penalty --- a well-posed,
+close-to-convex problem) and is grown geometrically toward a final value of
+3 (2D) or 4 (3D) as iterations proceed. This \emph{continuation} strategy is
+a standard way to steer SIMP optimization away from poor local minima that
+starting directly at $p=3$ can fall into.
+
+\subsection{7. Logging and export}
+
+Every iteration appends a row to \texttt{iterationLog} (objective, volume
+fraction, a perimeter-like ``complexity'' measure from
+\texttt{fem\_sq\_grad}, the non-discreteness metric from \texttt{get\_ND},
+node count, and wall-clock timestamps used for the post-loop timing report),
+prints a one-line progress summary, writes the current density/displacement/
+sensitivity fields to a \texttt{.pvd}/\texttt{.vtk} series for ParaView, and
+periodically checkpoints \texttt{iterationLog} to disk.
+
+\section{After the loop}
+
+Once all iterations complete, \texttt{top5001} reports the fraction of
+runtime spent in the FEM solve vs.\ metric computation vs.\ mesh adaptation.
+In 3D, if symmetry was used, \texttt{mesh\_reflect} mirrors the final mesh
+and density field across the modeled symmetry plane(s) to reconstruct the
+full part, and \texttt{export\_stl} extracts the $\rho = 0.5$ isosurface as
+a triangulated STL (plus an OpenSCAD \texttt{.scad} polyhedron) --- i.e.\ the
+actual solid shape implied by the optimized density field, ready for CAD or
+3D printing.
+
+\section{A note on determinism}
+
+Several library routines --- unstructured mesh generation
+(\texttt{mesh\_rect}/\texttt{mesh\_rect3D}) and greedy graph coloring during
+mesh adaptation (\texttt{bks\_clr})--- call \texttt{rand()}. Two runs with
+identical inputs and an unseeded generator will therefore produce slightly
+different meshes and iteration counts (though the same qualitative design
+and a very similar objective trajectory). Seed the generator
+(\texttt{rand('seed', \ldots)} in Octave) before calling \texttt{top5001} if
+a byte-for-byte reproducible run is needed, e.g.\ when comparing two versions
+of the file.
+
+\end{document}
