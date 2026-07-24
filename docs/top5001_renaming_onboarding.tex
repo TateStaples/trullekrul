@@ -1,0 +1,251 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{parskip}
+
+\titleformat{\section}{\normalfont\Large\bfseries}{\thesection}{1em}{}
+\titleformat{\subsection}{\normalfont\large\bfseries}{\thesubsection}{1em}{}
+
+\definecolor{codebg}{RGB}{245,245,245}
+\definecolor{codekw}{RGB}{0,90,150}
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  framerule=0.3pt,
+  rulecolor=\color{gray!50},
+  breaklines=true,
+  columns=fullflexible,
+  showstringspaces=false,
+  captionpos=b,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=8pt,
+  belowskip=8pt,
+}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!50!black,
+  urlcolor=blue!50!black,
+  citecolor=blue!50!black,
+}
+
+\title{\textbf{Onboarding: The \texttt{top5001.m} Variable-Renaming Refactor}}
+\author{trullekrul}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+This note documents the process used to produce \texttt{top5001\_renamed.m}, a
+version of the topology-optimization driver \texttt{top5001.m} with descriptive
+variable names in place of single letters and Greek-letter names. It is meant
+to bring a new contributor up to speed on \emph{what} was changed, \emph{why}
+the change was scoped the way it was, \emph{how} each rename was chosen, and
+\emph{how} correctness was verified without access to MATLAB itself.
+\end{abstract}
+
+\section{Background}
+
+\texttt{top5001.m} is a single self-contained MATLAB file (5{,}480 lines,
+120 local functions) implementing a mesh-adaptive topology optimization solver.
+It bundles two very different kinds of code in one file:
+
+\begin{itemize}
+  \item \textbf{The documented driver} (roughly the first 330 lines): the
+  \texttt{top5001} entry function itself, plus its direct problem-setup
+  helpers --- \texttt{optC} (the optimality-criteria update),
+  \texttt{mesh\_cant} / \texttt{mesh\_cant3D} (cantilever domain
+  construction), \texttt{get\_ND} (non-discreteness metric), and
+  \texttt{mesh\_reflect} (symmetry reflection before STL export). These are
+  described in the file's own header comments and are what a user actually
+  calls.
+  \item \textbf{A generic shared library} (the remaining $\sim$5{,}100
+  lines): mesh adaptation/refinement/coarsening (\texttt{adapt\_*},
+  \texttt{bks\_*}), FEM assembly (\texttt{fem\_*}), metric-space computations
+  (\texttt{metric\_*}), and STL export. This code is reused, largely
+  verbatim, across \texttt{top5000.m}, \texttt{top5001.m}, and
+  \texttt{top5002.m}, and it leans heavily on dense index-permutation
+  arithmetic (\texttt{sort}, \texttt{find}, linear indexing via
+  \texttt{R+(C-1)*N}, etc.).
+\end{itemize}
+
+\section{Scoping the rename}
+
+The request was to rename variables to be more descriptive, with no single
+letters or Greek-letter names (e.g.\ \texttt{eta}, \texttt{nu}). Two options
+were considered:
+
+\begin{enumerate}
+  \item Rename \emph{everything}, including the 5{,}100-line generic library.
+  \item Rename only the documented driver and its direct helpers, leaving the
+  generic library untouched.
+\end{enumerate}
+
+Option 2 was chosen. The generic library's terse variables (\texttt{C},
+\texttt{R}, \texttt{I}, \texttt{I1}, \texttt{Iq}, \ldots) are not
+incidental clutter --- they are scratch variables reused many times per
+function to hold whatever the next \texttt{sort}/\texttt{find} produced, and
+a single missed or ambiguous rename in that code has no local guard rail
+against silently changing which nodes get collapsed, which edges get
+flipped, or which tetrahedra get split. Since no MATLAB or Octave was
+available in the working environment at the time the scoping decision was
+made, that risk could not be bounded by testing. Renaming was therefore
+restricted to the $\sim$450 lines that are actually ``top5001'': the parts a
+user reads to understand \emph{this} algorithm, as opposed to the reusable
+geometry kernel underneath it.
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Renamed} & \textbf{Left unchanged} \\
+\midrule
+\texttt{top5001} (main driver) & \texttt{adapt\_mesh} and all \texttt{adapt\_*} helpers \\
+\texttt{optC} & \texttt{bks\_all}, \texttt{bks\_all3D}, and all \texttt{bks\_*} helpers \\
+\texttt{mesh\_cant}, \texttt{mesh\_cant3D} & \texttt{fem\_hooke}, \texttt{fem\_filter}, and all \texttt{fem\_*} helpers \\
+\texttt{get\_ND} & \texttt{metric\_pnorm}, \texttt{metric\_scale}, and all \texttt{metric\_*} helpers \\
+\texttt{mesh\_reflect} & \texttt{export\_stl}, \texttt{mesh\_rect}, \texttt{mesh\_rect3D}, \ldots \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Crucially, \emph{function names} and \emph{struct field names}
+(\texttt{bndmesh.edg}, \texttt{bndmesh.fac}, \texttt{bndmesh.crnds},
+\texttt{options.verbose}, \ldots) were left untouched everywhere, even inside
+the renamed functions. Those identifiers are the interface between the
+renamed driver and the untouched library --- changing them would require
+changing every reference across all 5{,}480 lines, defeating the point of a
+scoped, low-risk change.
+
+\section{How names were chosen}
+
+For each in-scope function, every parameter and local variable was mapped to
+a name describing its role, using the file's own docstring comments as the
+source of truth for meaning. A representative sample from the main driver:
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Original} & \textbf{Renamed} & \textbf{Meaning} \\
+\midrule
+\texttt{eta}     & \texttt{metricScalingFactor} & scaling factor for \texttt{metric\_pnorm} \\
+\texttt{nu}      & \texttt{poissonRatio}        & material Poisson ratio \\
+\texttt{do3D}    & \texttt{is3D}                & 2D/3D + load-case selector \\
+\texttt{Lmin}    & \texttt{filterLength}        & density filter radius \\
+\texttt{Tvol}    & \texttt{volumeFraction}      & target volume fraction \\
+\texttt{Emin}    & \texttt{minStiffnessRatio}   & min/max Young's modulus ratio \\
+\texttt{outnm}   & \texttt{outputDir}           & output directory \\
+\texttt{sclr}    & \texttt{iterationLog}        & per-iteration scalar log matrix \\
+\texttt{ii}      & \texttt{iter}                & optimization loop counter \\
+\texttt{dem} / \texttt{demN} & \texttt{elemVolumeWeight} / \texttt{nodalVolumeWeight} & element/nodal volume weights from \texttt{elem\_inv} \\
+\texttt{u}       & \texttt{dispField}           & FEM displacement solution, later its magnitude \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Two conventions kept the process mechanical and auditable:
+
+\begin{itemize}
+  \item \textbf{One name per variable's lifetime, not per line.} MATLAB
+  variables are frequently reassigned to a related quantity later in the
+  same function (e.g.\ \texttt{u} holds the raw FEM solution right after
+  \texttt{fem\_hooke}, then is overwritten with its nodal magnitude for
+  export). Each such variable kept a single new name valid across that whole
+  lifetime, matching the original code's own reuse pattern, rather than
+  inventing a new name at every reassignment.
+  \item \textbf{Calls into the untouched library were only touched on the
+  caller's side.} MATLAB dispatches by position, not by parameter name, so
+  renaming the local variable passed into e.g.\ \texttt{fem\_hooke(...)} does
+  not require touching \texttt{fem\_hooke}'s own internal parameter names.
+  This is what makes a scoped rename possible at all.
+\end{itemize}
+
+\section{Verifying correctness}
+
+Renaming by hand across $\sim$450 lines of numeric code is easy to get
+subtly wrong (a missed occurrence, a name collision between two variables
+that were distinct in the original). The rename was checked in two passes.
+
+\subsection{Static checks}
+
+Before any execution was possible, the diff was checked structurally:
+\begin{itemize}
+  \item identical counts of \texttt{function}, \texttt{if}, \texttt{else},
+  \texttt{for}, \texttt{while}, and \texttt{end} keywords between the
+  original and renamed regions;
+  \item identical parenthesis/bracket/brace counts;
+  \item every call into an untouched library function checked for identical
+  argument \emph{order and count} against the original;
+  \item a line-by-line diff of everything from \texttt{export\_stl} onward,
+  confirming the untouched library is byte-for-byte identical.
+\end{itemize}
+
+\subsection{Executable checks}
+
+GNU Octave (the open-source, largely MATLAB-compatible interpreter) was
+installed via \texttt{apt-get} specifically to close the gap left by static
+checking. Because several library routines (mesh generation, greedy edge/
+node coloring) call \texttt{rand()}, the original file is itself
+non-deterministic run to run --- so a fair comparison requires seeding the
+random generator identically before each run:
+
+\begin{lstlisting}[language=matlab]
+rand('seed', 42);
+top5001(nan, 2e-2, 0.5, 0.3, false, 2, 1, [], ...
+        1/10, 3, 1e-2, 'orig', 1.025, false, false);
+
+rand('seed', 42);
+top5001_renamed(nan, 2e-2, 0.5, 0.3, false, 2, 1, [], ...
+                1/10, 3, 1e-2, 'renamed', 1.025, false, false);
+\end{lstlisting}
+
+Three scenarios were run this way, each compared original vs.\ renamed with
+an identical seed:
+
+\begin{enumerate}
+  \item \textbf{Plain 2D}, no adaptation.
+  \item \textbf{2D with adaptation enabled} (\texttt{eta} finite), exercising
+  \texttt{metric\_pnorm}, \texttt{metric\_scale}, and \texttt{adapt\_mesh}.
+  \item \textbf{3D with symmetry and STL export}, exercising
+  \texttt{mesh\_cant3D}, \texttt{mesh\_reflect}, and \texttt{export\_stl}.
+\end{enumerate}
+
+In all three cases, the printed per-iteration diagnostics (objective, node
+count, volume fraction, complexity, non-discreteness) were identical between
+the two files, and in the 3D case the exported \texttt{rho.stl} binary files
+were byte-identical (\texttt{cmp} reported no difference). This is strong
+evidence that the rename changed no computed value anywhere in the exercised
+code paths.
+
+\section{What a future contributor should know}
+
+\begin{itemize}
+  \item \texttt{top5001\_renamed.m} is a parallel file, not a replacement.
+  \texttt{top5001.m} is untouched; the two can be diffed directly against
+  each other at any time.
+  \item Argument order and count for \texttt{top5001(\ldots)} itself did not
+  change, so every example invocation in the original header comments still
+  works unmodified against the renamed file.
+  \item The generic library (everything from \texttt{export\_stl} onward)
+  was deliberately left alone. Extending the rename into that code is a
+  substantially larger and riskier undertaking --- it would need the same
+  seeded-Octave verification strategy described above, applied function by
+  function, since the index-permutation style there offers far fewer
+  structural invariants to statically check against.
+  \item Octave (\texttt{apt-get install octave}) is sufficient for this kind
+  of verification work in environments without a MATLAB license; no
+  MATLAB-specific behavior was relied upon in \texttt{top5001.m}.
+\end{itemize}
+
+\end{document}
